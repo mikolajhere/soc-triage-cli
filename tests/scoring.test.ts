@@ -1,48 +1,37 @@
 import { describe, expect, it } from 'vitest';
 import { enrichIoc } from '../src/enrichment.js';
 import { parseIoc } from '../src/ioc.js';
-import { formatReport } from '../src/report.js';
+import { formatReport, sanitizeTerminal } from '../src/report.js';
 import { assessEnrichment } from '../src/scoring.js';
 
 describe('Enrichment, scoring, and reporting', () => {
-  it('scores malicious and benign offline fixtures accurately', async () => {
-    const bad = parseIoc('185.220.101.1');
-    const good = parseIoc('1.1.1.1');
-    const priv = parseIoc('192.168.1.50');
-    expect(bad && good && priv).toBeTruthy();
+  it('scores malicious, benign, private, and missing offline fixtures accurately', async () => {
+    const bad = parseIoc('185.220.101.1')!;
+    const good = parseIoc('1.1.1.1')!;
+    const priv = parseIoc('192.168.1.50')!;
+    const missing = parseIoc('9.9.9.9')!;
 
-    const badAssessment = assessEnrichment(await enrichIoc(bad!, { offline: true }));
-    expect(badAssessment.verdict).toBe('MALICIOUS');
-    expect(badAssessment.score).toBeGreaterThanOrEqual(70);
+    expect(assessEnrichment(await enrichIoc(bad, { offline: true })).verdict).toBe('MALICIOUS');
+    expect(assessEnrichment(await enrichIoc(good, { offline: true })).verdict).toBe('BENIGN');
+    expect(assessEnrichment(await enrichIoc(priv, { offline: true })).verdict).toBe('PRIVATE');
 
-    const goodAssessment = assessEnrichment(await enrichIoc(good!, { offline: true }));
-    expect(goodAssessment.verdict).toBe('BENIGN');
-    expect(goodAssessment.score).toBe(0);
-
-    const privAssessment = assessEnrichment(await enrichIoc(priv!, { offline: true }));
-    expect(privAssessment.verdict).toBe('PRIVATE');
+    const missingAssessment = assessEnrichment(await enrichIoc(missing, { offline: true }));
+    expect(missingAssessment.verdict).toBe('UNKNOWN');
+    expect(missingAssessment.reasons[0]).toContain('No offline fixture');
   });
 
-  it('handles live VirusTotal and AbuseIPDB responses via mocked fetch and surfaces HTTP errors', async () => {
+  it('refuses to mark as BENIGN when one reputation source errors or returns empty HTTP 200', async () => {
     const ioc = parseIoc('8.8.8.8')!;
-    const mockFetch: typeof fetch = async (input) => {
+    const partialErrorFetch: typeof fetch = async (input) => {
       const url = String(input);
       if (url.includes('virustotal.com')) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              attributes: {
-                last_analysis_stats: { malicious: 2, suspicious: 1, harmless: 70, undetected: 10 },
-                as_owner: 'TEST-ASN',
-                country: 'US',
-              },
-            },
-          }),
-          { status: 200 }
-        );
+        return new Response('rate limited', { status: 429 });
       }
       if (url.includes('abuseipdb.com')) {
-        return new Response('rate limited', { status: 429 });
+        return new Response(
+          JSON.stringify({ data: { abuseConfidenceScore: 0, totalReports: 0 } }),
+          { status: 200 }
+        );
       }
       return new Response(JSON.stringify({ name: 'TEST-NET', country: 'US' }), { status: 200 });
     };
@@ -50,27 +39,38 @@ describe('Enrichment, scoring, and reporting', () => {
     const bundle = await enrichIoc(ioc, {
       vtApiKey: 'dummy-vt-key',
       abuseIpDbApiKey: 'dummy-abuse-key',
-      fetchImpl: mockFetch,
+      fetchImpl: partialErrorFetch,
     });
     const assessment = assessEnrichment(bundle);
+    expect(assessment.verdict).toBe('UNKNOWN');
+    expect(bundle.errors.some((e) => e.includes('VirusTotal: HTTP 429'))).toBe(true);
 
-    expect(assessment.verdict).toBe('SUSPICIOUS');
-    expect(assessment.score).toBe(50);
-    expect(bundle.errors.some((e) => e.includes('AbuseIPDB: HTTP 429'))).toBe(true);
-    expect(bundle.rdap?.name).toBe('TEST-NET');
+    // Empty 200 JSON must not produce BENIGN
+    const empty200Fetch: typeof fetch = async () => new Response('{}', { status: 200 });
+    const emptyBundle = await enrichIoc(ioc, {
+      vtApiKey: 'dummy-vt-key',
+      abuseIpDbApiKey: 'dummy-abuse-key',
+      fetchImpl: empty200Fetch,
+    });
+    expect(assessEnrichment(emptyBundle).verdict).toBe('UNKNOWN');
   });
 
-  it('renders defanged markdown and valid JSON reports', async () => {
-    const ioc = parseIoc('185.220.101.1')!;
-    const assessment = assessEnrichment(await enrichIoc(ioc, { offline: true }));
+  it('sanitizes ANSI escape sequences, escapes markdown table cells, and defangs DNS records', async () => {
+    expect(sanitizeTerminal('\x1b[31mRED\x1b[0m\r\nline')).toBe('RED  line');
+
+    const ioc = parseIoc('malicious-login.example.com')!;
+    const bundle = await enrichIoc(ioc, { offline: true });
+    bundle.rdap = { name: 'EVIL|NET`FAKE\x1b[31m', country: 'XX' };
+    const assessment = assessEnrichment(bundle);
 
     const md = formatReport([assessment], 'markdown');
-    expect(md).toContain('# SOC Triage Report');
-    expect(md).toContain('185[.]220[.]101[.]1');
-    expect(md).toContain('**MALICIOUS**');
+    expect(md).toContain('Mode: offline');
+    expect(md).toContain('198[.]51[.]100[.]42');
+    expect(md).toContain('EVIL\\|NET\\`FAKE');
+    expect(md).not.toContain('\x1b[');
 
-    const json = JSON.parse(formatReport([assessment], 'json')) as Array<{ ioc: string; verdict: string }>;
-    expect(json[0]?.ioc).toBe('185[.]220[.]101[.]1');
-    expect(json[0]?.verdict).toBe('MALICIOUS');
+    const text = formatReport([assessment], 'text');
+    expect(text).toContain('198[.]51[.]100[.]42');
+    expect(text).not.toContain('\x1b[');
   });
 });

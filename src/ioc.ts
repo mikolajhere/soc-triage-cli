@@ -11,13 +11,17 @@ export interface ParsedIoc {
 }
 
 export function refang(input: string): string {
-  return input
+  const step1 = input
     .trim()
-    .replace(/^hxxps:\/\//i, 'https://')
-    .replace(/^hxxp:\/\//i, 'http://')
+    .replace(/\[(:\/\/)\]/g, '$1')
+    .replace(/\[:\]/g, ':')
     .replace(/\[\.\]/g, '.')
     .replace(/\(\.\)/g, '.')
-    .replace(/\[:\]/g, ':');
+    .replace(/\[dot\]/gi, '.')
+    .replace(/\(dot\)/gi, '.');
+  return step1
+    .replace(/^hxxps:\/\//i, 'https://')
+    .replace(/^hxxp:\/\//i, 'http://');
 }
 
 export function defang(value: string, type: IocType): string {
@@ -47,22 +51,89 @@ export function isPrivateIpv4(ip: string): boolean {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC6598
   if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // RFC2544 benchmark
   if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
   if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // multicast/reserved
   return false;
 }
 
+function expandIpv6(ip: string): number[] | null {
+  const clean = ip.replace(/^\[|\]$/g, '').split('%', 1)[0]?.toLowerCase() ?? '';
+  if (!clean || net.isIP(clean) !== 6) return null;
+
+  let working = clean;
+  // Convert trailing embedded IPv4 (e.g. ::ffff:10.0.0.1) into two 16-bit groups
+  const lastColon = working.lastIndexOf(':');
+  const tail = lastColon >= 0 ? working.slice(lastColon + 1) : '';
+  if (tail.includes('.') && net.isIP(tail) === 4) {
+    const octets = tail.split('.').map((o) => Number.parseInt(o, 10));
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (missing < 0) return null;
+
+  const full = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = full.map((g) => Number.parseInt(g, 16));
+  if (groups.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff)) return null;
+  return groups;
+}
+
 export function isPrivateIpv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  return (
-    lower === '::1' ||
-    lower === '::' ||
-    lower.startsWith('fc') ||
-    lower.startsWith('fd') ||
-    lower.startsWith('fe80:') ||
-    lower.startsWith('2001:db8:')
-  );
+  const groups = expandIpv6(ip);
+  if (!groups) return false;
+
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+
+  // :: (unspecified) or ::1 (loopback)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 <= 1) {
+    return true;
+  }
+  // IPv4-mapped ::ffff:0:0/96
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    const mapped = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+    return isPrivateIpv4(mapped);
+  }
+  // Unique Local fc00::/7 (0xfc00..0xfdff)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // Link-Local fe80::/10 (0xfe80..0xfebf)
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // Documentation 2001:db8::/32
+  if (g0 === 0x2001 && g1 === 0x0db8) return true;
+  // Multicast ff00::/8
+  if ((g0 & 0xff00) === 0xff00) return true;
+
+  return false;
+}
+
+const PRIVATE_DOMAIN_SUFFIXES = ['.local', '.internal', '.lan', '.home.arpa', '.corp', '.localhost'];
+
+export function isPrivateHost(host: string): boolean {
+  const unbracketed = host.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!unbracketed || unbracketed === 'localhost') return true;
+  const ipVer = net.isIP(unbracketed);
+  if (ipVer === 4) return isPrivateIpv4(unbracketed);
+  if (ipVer === 6) return isPrivateIpv6(unbracketed);
+  return PRIVATE_DOMAIN_SUFFIXES.some((suffix) => unbracketed.endsWith(suffix));
 }
 
 const MD5_RE = /^[a-f0-9]{32}$/i;
@@ -89,18 +160,19 @@ export function parseIoc(rawInput: string): ParsedIoc | null {
     return { raw: rawInput, normalized, defanged: normalized, type: 'md5', isPrivate: false };
   }
 
-  const ipVersion = net.isIP(cleaned);
+  const unbracketed = cleaned.replace(/^\[|\]$/g, '');
+  const ipVersion = net.isIP(unbracketed);
   if (ipVersion === 4) {
     return {
       raw: rawInput,
-      normalized: cleaned,
-      defanged: defang(cleaned, 'ipv4'),
+      normalized: unbracketed,
+      defanged: defang(unbracketed, 'ipv4'),
       type: 'ipv4',
-      isPrivate: isPrivateIpv4(cleaned),
+      isPrivate: isPrivateIpv4(unbracketed),
     };
   }
   if (ipVersion === 6) {
-    const normalized = cleaned.toLowerCase();
+    const normalized = unbracketed.toLowerCase();
     return {
       raw: rawInput,
       normalized,
@@ -114,16 +186,16 @@ export function parseIoc(rawInput: string): ParsedIoc | null {
     try {
       const parsed = new URL(cleaned);
       if (!parsed.hostname) return null;
-      const isPrivate =
-        parsed.hostname === 'localhost' ||
-        isPrivateIpv4(parsed.hostname) ||
-        isPrivateIpv6(parsed.hostname);
+      // Strip embedded credentials so they are never sent to external reputation services
+      parsed.username = '';
+      parsed.password = '';
+      const normalized = parsed.toString();
       return {
         raw: rawInput,
-        normalized: parsed.toString(),
-        defanged: defang(parsed.toString(), 'url'),
+        normalized,
+        defanged: defang(normalized, 'url'),
         type: 'url',
-        isPrivate,
+        isPrivate: isPrivateHost(parsed.hostname),
       };
     } catch {
       return null;
@@ -132,30 +204,74 @@ export function parseIoc(rawInput: string): ParsedIoc | null {
 
   if (DOMAIN_RE.test(cleaned)) {
     const normalized = cleaned.toLowerCase();
-    const isPrivate = normalized.endsWith('.local') || normalized.endsWith('.internal');
     return {
       raw: rawInput,
       normalized,
       defanged: defang(normalized, 'domain'),
       type: 'domain',
-      isPrivate,
+      isPrivate: isPrivateHost(normalized),
     };
   }
 
   return null;
 }
 
+const NON_DOMAIN_EXTENSIONS = new Set([
+  'exe', 'dll', 'sys', 'msi', 'bat', 'cmd', 'ps1', 'sh', 'vbs', 'jar', 'class', 'java',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'txt', 'csv', 'log', 'md',
+  'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'json', 'xml', 'yml', 'yaml',
+  'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'zip', 'tar', 'gz', 'rar', '7z',
+  'php', 'py', 'rb', 'go', 'rs', 'c', 'cpp', 'h', 'conf', 'cfg', 'ini', 'env', 'sql', 'db',
+  'nullpointerexception', 'exception', 'error',
+]);
+
+function trimTrailingPunctuation(token: string): string {
+  let out = token.replace(/[,.;:]+$/, '');
+  while (out.endsWith(')')) {
+    const opens = (out.match(/\(/g) ?? []).length;
+    const closes = (out.match(/\)/g) ?? []).length;
+    if (closes > opens) {
+      out = out.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
 const LOG_TOKEN_RE =
-  /(?:hxxps?:\/\/[^\s"'<>]+|https?:\/\/[^\s"'<>]+|\b[a-f0-9]{64}\b|\b[a-f0-9]{40}\b|\b[a-f0-9]{32}\b|\b(?:\d{1,3}(?:\[\.\]|\.)\d{1,3}(?:\[\.\]|\.)\d{1,3}(?:\[\.\]|\.)\d{1,3})\b|\b(?:[a-z0-9-]+\.)+[a-z]{2,24}\b)/gi;
+  /(?:hxxps?(?:\[:\]|:)\/\/[^\s"'<>]+|hxxps?\[(:\/\/)\][^\s"'<>]+|https?:\/\/[^\s"'<>]+|\b[a-f0-9]{64}\b|\b[a-f0-9]{40}\b|\b[a-f0-9]{32}\b|\b(?:\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3}(?:\[\.\]|\(\.\)|\.)\d{1,3})\b|(?<![a-z0-9._%+-])(?:[a-z0-9-]{1,63}(?:\[\.\]|\(\.\)|\[dot\]|\(dot\)|\.))+[a-z]{2,24}\b)/gi;
 
 export function extractIocsFromText(text: string): ParsedIoc[] {
   const seen = new Set<string>();
   const results: ParsedIoc[] = [];
 
   for (const match of text.matchAll(LOG_TOKEN_RE)) {
-    const token = match[0].replace(/[),.;:]+$/, '');
+    const rawMatch = match[0];
+    const startIdx = match.index ?? 0;
+    const endIdx = startIdx + rawMatch.length;
+
+    // Skip local part of an email address (e.g. john.doe@corp.com -> only corp.com is kept)
+    if (text[endIdx] === '@') {
+      continue;
+    }
+
+    const token = trimTrailingPunctuation(rawMatch);
     const parsed = parseIoc(token);
     if (!parsed) continue;
+
+    if (parsed.type === 'domain') {
+      const tld = parsed.normalized.split('.').at(-1) ?? '';
+      if (NON_DOMAIN_EXTENSIONS.has(tld)) {
+        continue;
+      }
+      // Skip likely class/file names like java.lang.something if prefixed by common non-TLD file words
+      const labels = parsed.normalized.split('.');
+      if (labels.some((l) => l === 'pdf' || l === 'exe' || l === 'dll') && labels.length >= 3) {
+        continue;
+      }
+    }
+
     const key = `${parsed.type}:${parsed.normalized}`;
     if (seen.has(key)) continue;
     seen.add(key);

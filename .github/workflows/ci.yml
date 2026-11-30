@@ -20,8 +20,15 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level=high
       - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm run build
-      - name: Smoke test CLI in offline mode
-        run: node dist/cli.js --file examples/sample-alert.log --extract-logs --offline --format markdown
+      - name: Smoke test CLI offline extraction and markdown output
+        run: |
+          OUT="$(node dist/cli.js --file examples/sample-alert.log --extract-logs --offline --format markdown)"
+          echo "$OUT"
+          echo "$OUT" | grep -q '185\[.\]220\[.\]101\[.\]1'
+          echo "$OUT" | grep -q '192\[.\]168\[.\]10\[.\]24'
+          echo "$OUT" | grep -q '44d88612fea8a8f36de82e1278abb02f'
+          echo "$OUT" | grep -q 'Mode: offline'

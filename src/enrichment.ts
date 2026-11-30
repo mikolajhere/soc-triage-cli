@@ -38,6 +38,7 @@ export interface EnrichmentBundle {
 export interface EnrichOptions {
   vtApiKey?: string;
   abuseIpDbApiKey?: string;
+  enableDns?: boolean;
   offline?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -71,17 +72,23 @@ async function fetchJson(
   url: string,
   headers: Record<string, string>,
   fetchImpl: typeof fetch,
-  timeoutMs: number
+  timeoutMs: number,
+  allowRedirects: boolean
 ): Promise<unknown> {
   const res = await fetchImpl(url, {
     method: 'GET',
     headers,
+    redirect: allowRedirects ? 'follow' : 'error',
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
   return res.json();
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 async function queryVirusTotal(
@@ -106,28 +113,43 @@ async function queryVirusTotal(
     `https://www.virustotal.com/api/v3/${pathSegment}`,
     { 'x-apikey': apiKey, accept: 'application/json' },
     fetchImpl,
-    timeoutMs
+    timeoutMs,
+    false
   )) as {
     data?: {
       attributes?: {
-        last_analysis_stats?: Record<string, number>;
-        reputation?: number;
-        as_owner?: string;
-        country?: string;
+        last_analysis_stats?: Record<string, unknown>;
+        reputation?: unknown;
+        as_owner?: unknown;
+        country?: unknown;
       };
     };
   };
 
-  const attrs = data.data?.attributes ?? {};
-  const stats = attrs.last_analysis_stats ?? {};
+  const attrs = data?.data?.attributes;
+  const stats = attrs?.last_analysis_stats;
+  if (!stats || typeof stats !== 'object') {
+    throw new Error('Missing last_analysis_stats in VirusTotal response');
+  }
+
+  const malicious = asNumber(stats['malicious']);
+  const suspicious = asNumber(stats['suspicious']);
+  const harmless = asNumber(stats['harmless']) ?? 0;
+  const undetected = asNumber(stats['undetected']) ?? 0;
+
+  if (malicious === null || suspicious === null) {
+    throw new Error('Malformed analysis counters in VirusTotal response');
+  }
+
+  const reputation = asNumber(attrs?.reputation);
   return {
-    malicious: stats['malicious'] ?? 0,
-    suspicious: stats['suspicious'] ?? 0,
-    harmless: stats['harmless'] ?? 0,
-    undetected: stats['undetected'] ?? 0,
-    ...(attrs.reputation !== undefined ? { reputation: attrs.reputation } : {}),
-    ...(attrs.as_owner ? { asOwner: attrs.as_owner } : {}),
-    ...(attrs.country ? { country: attrs.country } : {}),
+    malicious,
+    suspicious,
+    harmless,
+    undetected,
+    ...(reputation !== null ? { reputation } : {}),
+    ...(typeof attrs?.as_owner === 'string' && attrs.as_owner ? { asOwner: attrs.as_owner } : {}),
+    ...(typeof attrs?.country === 'string' && attrs.country ? { country: attrs.country } : {}),
   };
 }
 
@@ -142,24 +164,30 @@ async function queryAbuseIpDb(
     url,
     { Key: apiKey, Accept: 'application/json' },
     fetchImpl,
-    timeoutMs
+    timeoutMs,
+    false
   )) as {
-    data?: {
-      abuseConfidenceScore?: number;
-      totalReports?: number;
-      countryCode?: string;
-      isp?: string;
-      usageType?: string;
-    };
+    data?: Record<string, unknown>;
   };
 
-  const d = data.data ?? {};
+  const d = data?.data;
+  if (!d || typeof d !== 'object') {
+    throw new Error('Missing data object in AbuseIPDB response');
+  }
+  const confidence = asNumber(d['abuseConfidenceScore']);
+  const totalReports = asNumber(d['totalReports']);
+  if (confidence === null || totalReports === null) {
+    throw new Error('Malformed confidence fields in AbuseIPDB response');
+  }
+
   return {
-    abuseConfidenceScore: d.abuseConfidenceScore ?? 0,
-    totalReports: d.totalReports ?? 0,
-    ...(d.countryCode ? { countryCode: d.countryCode } : {}),
-    ...(d.isp ? { isp: d.isp } : {}),
-    ...(d.usageType ? { usageType: d.usageType } : {}),
+    abuseConfidenceScore: confidence,
+    totalReports,
+    ...(typeof d['countryCode'] === 'string' && d['countryCode']
+      ? { countryCode: d['countryCode'] }
+      : {}),
+    ...(typeof d['isp'] === 'string' && d['isp'] ? { isp: d['isp'] } : {}),
+    ...(typeof d['usageType'] === 'string' && d['usageType'] ? { usageType: d['usageType'] } : {}),
   };
 }
 
@@ -176,13 +204,20 @@ async function queryRdap(
     `https://rdap.org/${kind}/${encodeURIComponent(ioc.normalized)}`,
     { accept: 'application/rdap+json, application/json' },
     fetchImpl,
-    timeoutMs
-  )) as { name?: string; country?: string; handle?: string; ldhName?: string };
+    timeoutMs,
+    true
+  )) as { name?: unknown; country?: unknown; handle?: unknown; ldhName?: unknown };
 
+  const name =
+    typeof data.name === 'string'
+      ? data.name
+      : typeof data.ldhName === 'string'
+        ? data.ldhName
+        : undefined;
   return {
-    ...(data.name || data.ldhName ? { name: data.name ?? data.ldhName } : {}),
-    ...(data.country ? { country: data.country } : {}),
-    ...(data.handle ? { handle: data.handle } : {}),
+    ...(name ? { name } : {}),
+    ...(typeof data.country === 'string' && data.country ? { country: data.country } : {}),
+    ...(typeof data.handle === 'string' && data.handle ? { handle: data.handle } : {}),
   };
 }
 
@@ -198,7 +233,7 @@ export async function enrichIoc(ioc: ParsedIoc, options: EnrichOptions = {}): Pr
     }
     return {
       ioc,
-      errors: ['No offline fixture for this IOC; run without --offline for live lookup'],
+      errors: ['No offline fixture for this IOC'],
       mode: 'offline',
     };
   }
@@ -245,15 +280,18 @@ export async function enrichIoc(ioc: ParsedIoc, options: EnrichOptions = {}): Pr
     );
   }
 
-  if (ioc.type === 'domain') {
+  if (options.enableDns && ioc.type === 'domain') {
     tasks.push(
       dns
         .resolve4(ioc.normalized)
         .then((ips) => {
           bundle.dnsRecords = ips;
         })
-        .catch(() => {
-          // NXDOMAIN or no A record is normal for sinkholed/dead domains
+        .catch((err: unknown) => {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (code !== 'ENOTFOUND' && code !== 'ENODATA') {
+            bundle.errors.push(`DNS: ${code ?? 'lookup failed'}`);
+          }
         })
     );
   }

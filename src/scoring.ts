@@ -16,7 +16,7 @@ export function assessEnrichment(bundle: EnrichmentBundle): TriageAssessment {
       bundle,
       score: 0,
       verdict: 'PRIVATE',
-      reasons: ['Indicator falls in a private, loopback, or documentation IP/domain range.'],
+      reasons: ['Indicator falls in a private, loopback, or reserved IP/domain range.'],
       recommendedActions: [
         'Verify internal asset ownership in CMDB or DHCP/DNS logs instead of external threat intel.',
       ],
@@ -33,9 +33,12 @@ export function assessEnrichment(bundle: EnrichmentBundle): TriageAssessment {
     if (malicious >= 5) {
       score += 70;
       reasons.push(`VirusTotal flagged by ${malicious} security vendors as malicious.`);
-    } else if (malicious >= 1) {
-      score += 40;
-      reasons.push(`VirusTotal flagged by ${malicious} vendor(s) as malicious.`);
+    } else if (malicious >= 2) {
+      score += 45;
+      reasons.push(`VirusTotal flagged by ${malicious} vendors as malicious.`);
+    } else if (malicious === 1) {
+      score += 25;
+      reasons.push('VirusTotal flagged by 1 vendor as malicious (verify for false positive).');
     }
     if (suspicious >= 2) {
       score += 20;
@@ -52,7 +55,10 @@ export function assessEnrichment(bundle: EnrichmentBundle): TriageAssessment {
   if (bundle.abuseIpDb) {
     hasThreatSignal = true;
     const { abuseConfidenceScore, totalReports } = bundle.abuseIpDb;
-    if (abuseConfidenceScore >= 75) {
+    if (abuseConfidenceScore >= 85 && totalReports >= 20) {
+      score += 70;
+      reasons.push(`AbuseIPDB high confidence ${abuseConfidenceScore}% (${totalReports} reports).`);
+    } else if (abuseConfidenceScore >= 75) {
       score += 45;
       reasons.push(`AbuseIPDB confidence ${abuseConfidenceScore}% (${totalReports} reports).`);
     } else if (abuseConfidenceScore >= 25) {
@@ -69,15 +75,37 @@ export function assessEnrichment(bundle: EnrichmentBundle): TriageAssessment {
   score = Math.min(100, score);
 
   if (!hasThreatSignal) {
+    const reason =
+      bundle.mode === 'offline'
+        ? 'No offline fixture available for this indicator.'
+        : 'No reputation source returned usable data (check VT_API_KEY / ABUSEIPDB_API_KEY and lookup errors).';
+    return {
+      bundle,
+      score: 0,
+      verdict: 'UNKNOWN',
+      reasons: [reason],
+      recommendedActions: [
+        'Obtain reputation data from at least one configured source before closing the alert.',
+      ],
+    };
+  }
+
+  const hasReputationError = bundle.errors.some(
+    (e) => e.startsWith('VirusTotal:') || e.startsWith('AbuseIPDB:')
+  );
+
+  // Never downgrade to BENIGN when another configured reputation provider errored
+  if (score === 0 && hasReputationError) {
     return {
       bundle,
       score: 0,
       verdict: 'UNKNOWN',
       reasons: [
-        'No reputation source returned data (set VT_API_KEY and/or ABUSEIPDB_API_KEY for reputation checks).',
+        ...reasons,
+        'One or more reputation lookups failed; refusing to classify as BENIGN on partial data.',
       ],
       recommendedActions: [
-        'Configure VirusTotal or AbuseIPDB API keys and re-run triage before closing the alert.',
+        'Retry failed reputation lookups or verify manually before closing the alert.',
       ],
     };
   }
